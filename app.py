@@ -89,10 +89,7 @@ class DatabaseManager:
     def create_machine_info_table(self):
         """Create machine_info table for storing machine details"""
         try:
-            # First, drop the table if it exists to handle schema changes
-            drop_query = "DROP TABLE IF EXISTS machine_info;"
-            self.execute_query(drop_query)
-            
+            # Create table if it doesn't exist (don't drop existing data)
             query = """
             CREATE TABLE IF NOT EXISTS machine_info (
                 id SERIAL PRIMARY KEY,
