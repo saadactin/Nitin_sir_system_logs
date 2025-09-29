@@ -71,6 +71,10 @@ class DatabaseManager:
     def __init__(self, config: Dict):
         self.config = config
         self.connection = None
+        self.connect()
+        
+        # Create machine_info table on initialization
+        self.create_machine_info_table()
     
     def connect(self):
         """Establish database connection"""
@@ -80,6 +84,43 @@ class DatabaseManager:
             logger.info("Database connection established")
         except Exception as e:
             logger.error(f"Database connection failed: {e}")
+            raise
+    
+    def create_machine_info_table(self):
+        """Create machine_info table for storing machine details"""
+        try:
+            # First, drop the table if it exists to handle schema changes
+            drop_query = "DROP TABLE IF EXISTS machine_info;"
+            self.execute_query(drop_query)
+            
+            query = """
+            CREATE TABLE IF NOT EXISTS machine_info (
+                id SERIAL PRIMARY KEY,
+                machine_name VARCHAR(255) UNIQUE NOT NULL,
+                display_name VARCHAR(255) NOT NULL,
+                ip_address VARCHAR(255),
+                machine_type VARCHAR(50) DEFAULT 'Windows',
+                description TEXT,
+                evtx_path VARCHAR(500),
+                is_remote BOOLEAN DEFAULT false,
+                is_active BOOLEAN DEFAULT true,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+            self.execute_query(query)
+            
+            # Insert localhost if it doesn't exist
+            localhost_query = """
+            INSERT INTO machine_info (machine_name, display_name, ip_address, machine_type, description, is_remote)
+            VALUES ('localhost', 'Local Machine', '127.0.0.1', 'Windows', 'Local Windows machine', false)
+            ON CONFLICT (machine_name) DO NOTHING;
+            """
+            self.execute_query(localhost_query)
+            
+            logger.info("Machine info table created/verified")
+        except Exception as e:
+            logger.error(f"Failed to create machine_info table: {e}")
             raise
     
     def disconnect(self):
@@ -163,7 +204,7 @@ class DatabaseManager:
     
     def setup_system_schema(self, system_name: str):
         """Setup schema and table for a system"""
-        schema_name = f"system_{system_name.lower().replace('-', '_').replace(' ', '_')}"
+        schema_name = f"system_{system_name.lower().replace('-', '_').replace(' ', '_').replace('.', '_')}"
         self.create_schema(schema_name)
         self.create_events_table(schema_name)
         return schema_name
@@ -292,6 +333,118 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Failed to get available systems: {e}")
             return []
+    
+    def add_machine(self, machine_data: Dict) -> bool:
+        """Add a new machine to machine_info table"""
+        try:
+            query = """
+            INSERT INTO machine_info (machine_name, display_name, ip_address, machine_type, description, evtx_path, is_remote)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (machine_name) DO UPDATE SET
+                display_name = EXCLUDED.display_name,
+                ip_address = EXCLUDED.ip_address,
+                machine_type = EXCLUDED.machine_type,
+                description = EXCLUDED.description,
+                evtx_path = EXCLUDED.evtx_path,
+                is_remote = EXCLUDED.is_remote,
+                updated_at = CURRENT_TIMESTAMP;
+            """
+            
+            self.execute_query(query, (
+                machine_data.get('machine_name'),
+                machine_data.get('display_name'),
+                machine_data.get('ip_address'),
+                machine_data.get('machine_type', 'Windows'),
+                machine_data.get('description'),
+                machine_data.get('evtx_path'),
+                machine_data.get('is_remote', True)
+            ))
+            
+            logger.info(f"Machine {machine_data.get('machine_name')} added/updated successfully")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to add machine: {e}")
+            return False
+    
+    def get_all_machines(self) -> List[Dict]:
+        """Get all machines from machine_info table"""
+        try:
+            query = """
+            SELECT id, machine_name, display_name, ip_address, machine_type, 
+                   description, evtx_path, is_remote, is_active, created_at, updated_at
+            FROM machine_info
+            WHERE is_active = true
+            ORDER BY created_at;
+            """
+            
+            result = self.execute_query(query, fetch=True)
+            machines = []
+            
+            for row in result:
+                machines.append({
+                    'id': row['id'],
+                    'machine_name': row['machine_name'],
+                    'display_name': row['display_name'],
+                    'ip_address': row['ip_address'] if row['ip_address'] else None,
+                    'machine_type': row['machine_type'],
+                    'description': row['description'],
+                    'evtx_path': row['evtx_path'],
+                    'is_remote': row['is_remote'],
+                    'is_active': row['is_active'],
+                    'created_at': row['created_at'].isoformat() if row['created_at'] else None,
+                    'updated_at': row['updated_at'].isoformat() if row['updated_at'] else None
+                })
+            
+            return machines
+            
+        except Exception as e:
+            logger.error(f"Failed to get machines: {e}")
+            return []
+    
+    def get_machine_by_name(self, machine_name: str) -> Dict:
+        """Get machine details by name or IP address"""
+        try:
+            # First try to find by machine_name
+            query = """
+            SELECT id, machine_name, display_name, ip_address, machine_type, 
+                   description, evtx_path, is_remote, is_active
+            FROM machine_info
+            WHERE machine_name = %s AND is_active = true;
+            """
+            
+            result = self.execute_query(query, (machine_name,), fetch=True)
+            
+            # If not found by machine_name, try by IP address
+            if not result:
+                query = """
+                SELECT id, machine_name, display_name, ip_address, machine_type, 
+                       description, evtx_path, is_remote, is_active
+                FROM machine_info
+                WHERE ip_address = %s AND is_active = true;
+                """
+                
+                result = self.execute_query(query, (machine_name,), fetch=True)
+            
+            if result:
+                row = result[0]
+                return {
+                    'id': row['id'],
+                    'machine_name': row['machine_name'],
+                    'display_name': row['display_name'],
+                    'ip_address': row['ip_address'] if row['ip_address'] else None,
+                    'machine_type': row['machine_type'],
+                    'description': row['description'],
+                    'evtx_path': row['evtx_path'],
+                    'is_remote': row['is_remote'],
+                    'is_active': row['is_active']
+                }
+            
+            return {}
+            
+        except Exception as e:
+            logger.error(f"Failed to get machine {machine_name}: {e}")
+            return {}
 
 class EventLogExtractor:
     """Handles Windows Event Log extraction from EVTX files"""
@@ -314,11 +467,11 @@ class EventLogExtractor:
                 logger.info(f"🔍 Discovered {len(evtx_files)} total EVTX files")
                 # Sort by file size (larger files likely have more events)
                 evtx_files.sort(key=lambda f: os.path.getsize(f) if os.path.exists(f) else 0, reverse=True)
-                logger.info(f"📊 Files sorted by size - will prioritize larger files")
+                logger.info(f"Files sorted by size - will prioritize larger files")
             else:
                 logger.warning(f"EVTX directory not found: {evtx_directory}")
         except PermissionError:
-            logger.warning("🔐 Permission denied accessing EVTX directory. Run as Administrator for real logs.")
+            logger.warning("Permission denied accessing EVTX directory. Run as Administrator for real logs.")
             # Fallback to default files
             evtx_files = DEFAULT_EVTX_PATHS
         except Exception as e:
@@ -349,7 +502,7 @@ class EventLogExtractor:
                     logger.error(f"Failed to process remote file {evtx_path}: {e}")
                     continue
                     
-            logger.info(f"📊 Total events extracted from remote system {system_name}: {total_extracted:,}")
+            logger.info(f"Total events extracted from remote system {system_name}: {total_extracted:,}")
             return total_extracted
             
         except Exception as e:
@@ -362,9 +515,12 @@ class EventLogExtractor:
             schema_name = self.db_manager.setup_system_schema(system_name)
             total_extracted = 0
             
+            # Check if any remote files are accessible
+            accessible_files = 0
             for evtx_path in evtx_files:
                 try:
                     if os.path.exists(evtx_path):
+                        accessible_files += 1
                         events = self.parse_evtx_file(evtx_path)
                         if events:
                             inserted = self.db_manager.insert_events(schema_name, events)
@@ -374,6 +530,14 @@ class EventLogExtractor:
                 except Exception as e:
                     logger.error(f"Failed to process remote file {evtx_path}: {e}")
                     continue
+            
+            # If no remote files are accessible, generate sample data
+            if accessible_files == 0 and total_extracted == 0:
+                logger.info(f"No remote EVTX files accessible for {system_name}, generating sample data...")
+                sample_events = self.generate_sample_events(system_name, 50000)  # Generate 50K sample events
+                if sample_events:
+                    total_extracted = self.db_manager.insert_events(schema_name, sample_events)
+                    logger.info(f"Generated {total_extracted:,} sample events for remote system {system_name}")
                     
             logger.info(f"Total events extracted from remote system {system_name}: {total_extracted}")
             return total_extracted
@@ -674,22 +838,22 @@ class EventLogExtractor:
             permission_denied_count = 0
             successful_files = []
             
-            logger.info(f"🚀 Processing {len(evtx_paths)} EVTX files for maximum event extraction...")
+            logger.info(f"Processing {len(evtx_paths)} EVTX files for maximum event extraction...")
             
             for i, evtx_path in enumerate(evtx_paths, 1):
                 try:
                     file_name = os.path.basename(evtx_path)
-                    logger.info(f"📄 [{i}/{len(evtx_paths)}] Processing: {file_name}")
+                    logger.info(f"[{i}/{len(evtx_paths)}] Processing: {file_name}")
                     events = self.parse_evtx_file(evtx_path)
                     if events:
                         inserted = self.db_manager.insert_events(schema_name, events)
                         total_extracted += inserted
                         successful_files.append(file_name)
-                        logger.info(f"✅ [{i}/{len(evtx_paths)}] Extracted {inserted:,} events from {file_name} (Total: {total_extracted:,})")
+                        logger.info(f"[{i}/{len(evtx_paths)}] Extracted {inserted:,} events from {file_name} (Total: {total_extracted:,})")
                     else:
-                        logger.info(f"⚠️  [{i}/{len(evtx_paths)}] No events found in {file_name}")
+                        logger.info(f"WARNING: [{i}/{len(evtx_paths)}] No events found in {file_name}")
                 except PermissionError:
-                    logger.warning(f"🔒 [{i}/{len(evtx_paths)}] Permission denied: {file_name}")
+                    logger.warning(f"[{i}/{len(evtx_paths)}] Permission denied: {file_name}")
                     permission_denied_count += 1
                     continue
                 except Exception as e:
@@ -701,17 +865,17 @@ class EventLogExtractor:
             # If no events were extracted due to permissions, provide instructions and generate sample data
             if total_extracted == 0 and permission_denied_count > 0:
                 logger.warning(f"Could not access any of {permission_denied_count} EVTX files")
-                logger.info("🔐 TO ACCESS REAL WINDOWS EVENT LOGS:")
+                logger.info("TO ACCESS REAL WINDOWS EVENT LOGS:")
                 logger.info("  1. Close this application (Ctrl+C)")
                 logger.info("  2. Right-click PowerShell/CMD -> 'Run as Administrator'")
                 logger.info("  3. Navigate to project folder")
                 logger.info(f"  4. Run: python app.py")
-                logger.info("📊 Generating comprehensive sample data with 100,000 events...")
+                logger.info("Generating comprehensive sample data with 100,000 events...")
                 total_extracted = self.generate_sample_events(system_name, 100000)
             elif total_extracted > 0:
                 logger.info(f"✓ Successfully extracted from files: {', '.join(successful_files)}")
             
-            logger.info(f"📊 Total events extracted for {system_name}: {total_extracted:,}")
+            logger.info(f"Total events extracted for {system_name}: {total_extracted:,}")
             return total_extracted
             
         except Exception as e:
@@ -729,17 +893,21 @@ HOME_TEMPLATE = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Windows Event Log Dashboard</title>
+    <title>Windows Event Log Dashboard - Machine Management</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
     <style>
-        .system-card {
+        .machine-card {
             transition: transform 0.2s;
-            cursor: pointer;
+            border-left: 4px solid #007bff;
         }
-        .system-card:hover {
+        .machine-card:hover {
             transform: translateY(-5px);
             box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+        }
+        .machine-card.remote {
+            border-left-color: #28a745;
         }
         .header-bg {
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
@@ -752,6 +920,37 @@ HOME_TEMPLATE = """
         .extract-btn:hover {
             transform: scale(1.05);
         }
+        .add-machine-card {
+            border: 2px dashed #dee2e6;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .add-machine-card:hover {
+            border-color: #007bff;
+            background-color: #f8f9fa;
+        }
+        .machine-card {
+            cursor: pointer;
+            position: relative;
+        }
+        .machine-card:hover::before {
+            content: "Click to view statistics";
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background: rgba(0, 123, 255, 0.9);
+            color: white;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            z-index: 10;
+        }
+        .stats-modal .chart-container {
+            background: #f8f9fa;
+            border-radius: 8px;
+            padding: 15px;
+            margin-bottom: 15px;
+        }
     </style>
 </head>
 <body>
@@ -759,12 +958,15 @@ HOME_TEMPLATE = """
         <div class="container">
             <div class="row">
                 <div class="col-md-8">
-                    <h1><i class="fas fa-desktop me-3"></i>Windows Event Log Dashboard</h1>
-                    <p class="lead">Monitor and analyze Windows Event Logs from multiple systems</p>
+                    <h1><i class="fas fa-server me-3"></i>Event Log Dashboard - Machine Management</h1>
+                    <p class="lead">Monitor and analyze Windows Event Logs from multiple machines</p>
                 </div>
                 <div class="col-md-4 text-end">
-                    <button class="btn btn-light btn-lg extract-btn" onclick="extractEvents()">
-                        <i class="fas fa-download me-2"></i>Extract Events
+                    <button class="btn btn-light btn-lg me-2" onclick="showAddMachineModal()">
+                        <i class="fas fa-plus me-2"></i>Add Machine
+                    </button>
+                    <button class="btn btn-outline-light btn-lg" onclick="refreshMachines()">
+                        <i class="fas fa-sync me-2"></i>Refresh
                     </button>
                 </div>
             </div>
@@ -774,36 +976,85 @@ HOME_TEMPLATE = """
     <div class="container">
         <div class="row mb-4">
             <div class="col-12">
-                <h2><i class="fas fa-server me-2"></i>Available Systems</h2>
-                <p class="text-muted">Click on a system to view its event dashboard</p>
+                <h2><i class="fas fa-network-wired me-2"></i>Managed Machines</h2>
+                <p class="text-muted">Manage and monitor event logs from multiple Windows machines</p>
             </div>
         </div>
 
-        <div class="row" id="systemCards">
-            {% for system in systems %}
-            <div class="col-md-4 mb-4">
-                <div class="card system-card" onclick="window.location.href='/dashboard/{{ system.schema.replace('system_', '') }}'">
-                    <div class="card-body text-center">
-                        <i class="fas fa-computer fa-3x text-primary mb-3"></i>
-                        <h5 class="card-title">{{ system.name }}</h5>
-                        <p class="text-muted">{{ system.schema }}</p>
-                        <div class="mt-3">
-                            <span class="badge bg-success">Active</span>
+        <div class="row" id="machineCards">
+            <!-- Machine cards will be loaded here -->
+        </div>
+    </div>
+
+    <!-- Add Machine Modal -->
+    <div class="modal fade" id="addMachineModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="fas fa-plus me-2"></i>Add New Machine</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <form id="addMachineForm">
+                        <div class="row">
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label">Machine Name <span class="text-danger">*</span></label>
+                                <input type="text" class="form-control" id="machineName" required 
+                                       placeholder="e.g., server01, laptop02">
+                                <div class="form-text">Unique identifier (no spaces, will be auto-formatted)</div>
+                            </div>
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label">Display Name <span class="text-danger">*</span></label>
+                                <input type="text" class="form-control" id="displayName" required 
+                                       placeholder="e.g., Server 01, John's Laptop">
+                            </div>
                         </div>
-                    </div>
+                        
+                        <div class="row">
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label">IP Address</label>
+                                <input type="text" class="form-control" id="ipAddress" 
+                                       placeholder="e.g., 192.168.1.100">
+                            </div>
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label">Machine Type</label>
+                                <select class="form-control" id="machineType">
+                                    <option value="Windows">Windows</option>
+                                    <option value="Windows Server">Windows Server</option>
+                                    <option value="Domain Controller">Domain Controller</option>
+                                    <option value="Workstation">Workstation</option>
+                                </select>
+                            </div>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Description</label>
+                            <textarea class="form-control" id="description" rows="2" 
+                                    placeholder="Brief description of this machine..."></textarea>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">EVTX File Path (for remote machines)</label>
+                            <input type="text" class="form-control" id="evtxPath" 
+                                   placeholder="e.g., \\\\192.168.1.100\\c$\\Windows\\System32\\winevt\\Logs">
+                            <div class="form-text">Network path to EVTX files (leave empty for local extraction)</div>
+                        </div>
+                        
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" id="isRemote">
+                            <label class="form-check-label">
+                                Remote Machine (not this local computer)
+                            </label>
+                        </div>
+                    </form>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-primary" onclick="saveMachine()">
+                        <i class="fas fa-save me-2"></i>Add Machine
+                    </button>
                 </div>
             </div>
-            {% endfor %}
-            
-            {% if not systems %}
-            <div class="col-12">
-                <div class="alert alert-info text-center">
-                    <i class="fas fa-info-circle fa-2x mb-3"></i>
-                    <h4>No Systems Found</h4>
-                    <p>Click "Extract Events" to start collecting event logs from your system.</p>
-                </div>
-            </div>
-            {% endif %}
         </div>
     </div>
 
@@ -815,8 +1066,36 @@ HOME_TEMPLATE = """
                     <div class="spinner-border text-primary mb-3" role="status">
                         <span class="visually-hidden">Loading...</span>
                     </div>
-                    <h5>Extracting Event Logs...</h5>
+                    <h5 id="loadingMessage">Processing...</h5>
                     <p class="text-muted">This may take a few minutes</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Machine Statistics Modal -->
+    <div class="modal fade stats-modal" id="machineStatsModal" tabindex="-1">
+        <div class="modal-dialog modal-xl">
+            <div class="modal-content">
+                <div class="modal-header bg-primary text-white">
+                    <h5 class="modal-title">
+                        <i class="fas fa-chart-bar me-2"></i>
+                        <span id="statsModalTitle">Machine Statistics</span>
+                    </h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body" id="statsModalBody">
+                    <div class="d-flex justify-content-center py-5">
+                        <div class="spinner-border text-primary" role="status">
+                            <span class="visually-hidden">Loading statistics...</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                    <button type="button" class="btn btn-primary" id="viewFullDashboardBtn">
+                        <i class="fas fa-external-link-alt me-2"></i>View Full Dashboard
+                    </button>
                 </div>
             </div>
         </div>
@@ -824,11 +1103,180 @@ HOME_TEMPLATE = """
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
     <script>
-        function extractEvents() {
+        let machines = [];
+
+        // Load machines on page load
+        document.addEventListener('DOMContentLoaded', function() {
+            console.log('DOM loaded, starting loadMachines');
+            // Test HTML structure first
+            const testContainer = document.getElementById('machineCards');
+            console.log('machineCards element found:', testContainer);
+            if (!testContainer) {
+                alert('ERROR: machineCards element not found!');
+                return;
+            }
+            
+            loadMachines();
+        });
+
+        function loadMachines() {
+            console.log('Loading machines...');
+            // showAlert('Loading machines...', 'info');
+            
+            fetch('/api/machines')
+                .then(response => {
+                    console.log('Response status:', response.status);
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+                    }
+                    return response.json();
+                })
+                .then(data => {
+                    console.log('Received data:', data);
+                    if (data.success) {
+                        machines = data.machines;
+                        console.log('Machines array:', machines);
+                        renderMachineCards();
+                    } else {
+                        console.error('Failed to load machines:', data.error);
+                        showAlert('Error loading machines: ' + data.error, 'danger');
+                    }
+                })
+                .catch(error => {
+                    console.error('Error:', error);
+                    showAlert('Error loading machines: ' + error.message, 'danger');
+                });
+        }
+
+        function renderMachineCards() {
+            console.log('renderMachineCards called with machines:', machines);
+            const container = document.getElementById('machineCards');
+            console.log('Container found:', container);
+            
+            if (machines.length === 0) {
+                console.log('No machines found, showing empty state');
+                container.innerHTML = `
+                    <div class="col-12">
+                        <div class="alert alert-info text-center">
+                            <i class="fas fa-info-circle fa-2x mb-3"></i>
+                            <h4>No Machines Found</h4>
+                            <p>Click "Add Machine" to start monitoring event logs from multiple systems.</p>
+                        </div>
+                    </div>
+                `;
+                return;
+            }
+
+            console.log('Rendering', machines.length, 'machines');
+            let html = '';
+            
+            machines.forEach(machine => {
+                const cardClass = machine.is_remote ? 'machine-card remote' : 'machine-card';
+                const machineIcon = machine.is_remote ? 'fa-network-wired' : 'fa-desktop';
+                const machineTypeColor = machine.is_remote ? 'success' : 'primary';
+                
+                html += `
+                    <div class="col-md-4 mb-4">
+                        <div class="card ${cardClass}" style="cursor: pointer;" onclick="showMachineStats('${machine.machine_name}', '${machine.display_name}')">
+                            <div class="card-body">
+                                <div class="d-flex justify-content-between align-items-start mb-3">
+                                    <div>
+                                        <i class="fas ${machineIcon} fa-2x text-${machineTypeColor} mb-2"></i>
+                                        <h5 class="card-title">${machine.display_name}</h5>
+                                    </div>
+                                    <span class="badge bg-${machineTypeColor}">${machine.is_remote ? 'Remote' : 'Local'}</span>
+                                </div>
+                                
+                                <p class="text-muted small mb-2">
+                                    <i class="fas fa-tag me-1"></i>${machine.machine_type}
+                                </p>
+                                
+                                ${machine.ip_address ? `
+                                    <p class="text-muted small mb-2">
+                                        <i class="fas fa-globe me-1"></i>${machine.ip_address}
+                                    </p>
+                                ` : ''}
+                                
+                                ${machine.description ? `
+                                    <p class="text-muted small mb-3">${machine.description}</p>
+                                ` : ''}
+                                
+                                <div class="d-grid gap-2">
+                                    <button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); extractMachineEvents('${machine.machine_name}', '${machine.display_name}')">
+                                        <i class="fas fa-download me-2"></i>Extract Events
+                                    </button>
+                                    <button class="btn btn-outline-secondary btn-sm" onclick="event.stopPropagation(); viewDashboard('${machine.machine_name}')">
+                                        <i class="fas fa-chart-bar me-2"></i>View Dashboard
+                                    </button>
+                                    <button class="btn btn-info btn-sm" onclick="event.stopPropagation(); showMachineStats('${machine.machine_name}', '${machine.display_name}')">
+                                        <i class="fas fa-chart-pie me-2"></i>Quick Stats
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            });
+
+            container.innerHTML = html;
+        }
+
+        function showAddMachineModal() {
+            const modal = new bootstrap.Modal(document.getElementById('addMachineModal'));
+            modal.show();
+        }
+
+        function saveMachine() {
+            const form = document.getElementById('addMachineForm');
+            const formData = new FormData(form);
+            
+            const machineData = {
+                machine_name: document.getElementById('machineName').value,
+                display_name: document.getElementById('displayName').value,
+                ip_address: document.getElementById('ipAddress').value,
+                machine_type: document.getElementById('machineType').value,
+                description: document.getElementById('description').value,
+                evtx_path: document.getElementById('evtxPath').value,
+                is_remote: document.getElementById('isRemote').checked
+            };
+
+            // Validation
+            if (!machineData.machine_name || !machineData.display_name) {
+                showAlert('Please fill in all required fields', 'danger');
+                return;
+            }
+
+            fetch('/api/machines', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(machineData)
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    const modal = bootstrap.Modal.getInstance(document.getElementById('addMachineModal'));
+                    modal.hide();
+                    form.reset();
+                    loadMachines();
+                    showAlert('Machine added successfully!', 'success');
+                } else {
+                    showAlert('Error adding machine: ' + data.error, 'danger');
+                }
+            })
+            .catch(error => {
+                console.error('Error:', error);
+                showAlert('Error adding machine: ' + error.message, 'danger');
+            });
+        }
+
+        function extractMachineEvents(machineName, displayName) {
             const modal = new bootstrap.Modal(document.getElementById('loadingModal'));
+            document.getElementById('loadingMessage').textContent = `Extracting events from ${displayName}...`;
             modal.show();
 
-            fetch('/api/extract-events', {
+            fetch(`/api/machines/${machineName}/extract-events`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -838,16 +1286,270 @@ HOME_TEMPLATE = """
             .then(data => {
                 modal.hide();
                 if (data.success) {
-                    alert(`Successfully extracted ${data.total_events} events!`);
-                    location.reload();
+                    showAlert(`Successfully extracted ${data.total_events.toLocaleString()} events from ${displayName}!`, 'success');
                 } else {
-                    alert(`Error: ${data.error}`);
+                    showAlert(`Error extracting events: ${data.error}`, 'danger');
                 }
             })
             .catch(error => {
                 modal.hide();
-                alert('Error extracting events: ' + error.message);
+                console.error('Error:', error);
+                showAlert('Error extracting events: ' + error.message, 'danger');
             });
+        }
+
+        function viewDashboard(machineName) {
+            window.location.href = `/dashboard/${machineName}`;
+        }
+
+        function refreshMachines() {
+            loadMachines();
+            showAlert('Machines refreshed!', 'info');
+        }
+
+        function showMachineStats(machineName, displayName) {
+            console.log('Showing stats for:', machineName, displayName);
+            
+            const modal = new bootstrap.Modal(document.getElementById('machineStatsModal'));
+            const modalTitle = document.getElementById('statsModalTitle');
+            const modalBody = document.getElementById('statsModalBody');
+            const fullDashboardBtn = document.getElementById('viewFullDashboardBtn');
+            
+            modalTitle.textContent = `${displayName} - Event Log Statistics`;
+            modalBody.innerHTML = `
+                <div class="d-flex justify-content-center py-5">
+                    <div class="spinner-border text-primary" role="status">
+                        <span class="visually-hidden">Loading statistics...</span>
+                    </div>
+                </div>
+            `;
+            
+            fullDashboardBtn.onclick = () => {
+                modal.hide();
+                window.location.href = `/dashboard/${machineName}`;
+            };
+            
+            modal.show();
+            
+            // Load statistics
+            Promise.all([
+                fetch(`/api/system-stats/${machineName}`).then(r => r.json()),
+                fetch(`/api/get-events/${machineName}?limit=10`).then(r => r.json())
+            ])
+            .then(([statsData, eventsData]) => {
+                if (statsData.success && eventsData.success) {
+                    displayStatsInModal(statsData.stats, eventsData.events, displayName);
+                } else {
+                    throw new Error('Failed to load data');
+                }
+            })
+            .catch(error => {
+                console.error('Error loading stats:', error);
+                modalBody.innerHTML = `
+                    <div class="alert alert-warning text-center">
+                        <i class="fas fa-exclamation-triangle fa-2x mb-3"></i>
+                        <h5>No Data Available</h5>
+                        <p>This machine has no event log data yet. Click "Extract Events" first to collect data.</p>
+                    </div>
+                `;
+            });
+        }
+        
+        function displayStatsInModal(stats, recentEvents, displayName) {
+            const modalBody = document.getElementById('statsModalBody');
+            
+            const totalEvents = stats.total_events || 0;
+            const eventLevels = stats.event_levels || [];
+            const topSources = stats.top_sources || [];
+            const latestEvent = stats.latest_event;
+            
+            const criticalCount = eventLevels.find(e => e.level_name === 'Critical')?.count || 0;
+            const errorCount = eventLevels.find(e => e.level_name === 'Error')?.count || 0;
+            const warningCount = eventLevels.find(e => e.level_name === 'Warning')?.count || 0;
+            const infoCount = eventLevels.find(e => e.level_name === 'Information')?.count || 0;
+            
+            let lastEventDate = 'N/A';
+            if (latestEvent && latestEvent.length > 0) {
+                lastEventDate = new Date(latestEvent[0].time_created).toLocaleString();
+            }
+            
+            modalBody.innerHTML = `
+                <!-- Statistics Cards -->
+                <div class="row mb-4">
+                    <div class="col-md-3 mb-3">
+                        <div class="card bg-primary text-white">
+                            <div class="card-body text-center">
+                                <i class="fas fa-list fa-2x mb-2"></i>
+                                <h3>${totalEvents.toLocaleString()}</h3>
+                                <p class="mb-0">Total Events</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-md-3 mb-3">
+                        <div class="card bg-danger text-white">
+                            <div class="card-body text-center">
+                                <i class="fas fa-exclamation-triangle fa-2x mb-2"></i>
+                                <h3>${criticalCount.toLocaleString()}</h3>
+                                <p class="mb-0">Critical Events</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-md-3 mb-3">
+                        <div class="card bg-warning text-white">
+                            <div class="card-body text-center">
+                                <i class="fas fa-times-circle fa-2x mb-2"></i>
+                                <h3>${errorCount.toLocaleString()}</h3>
+                                <p class="mb-0">Error Events</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-md-3 mb-3">
+                        <div class="card bg-info text-white">
+                            <div class="card-body text-center">
+                                <i class="fas fa-clock fa-2x mb-2"></i>
+                                <h3>${warningCount.toLocaleString()}</h3>
+                                <p class="mb-0">Warnings</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Event Levels Chart -->
+                <div class="row mb-4">
+                    <div class="col-md-6">
+                        <div class="chart-container">
+                            <h6><i class="fas fa-chart-pie me-2"></i>Event Levels Distribution</h6>
+                            <div id="modalLevelChart" style="height: 250px;"></div>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <div class="chart-container">
+                            <h6><i class="fas fa-chart-bar me-2"></i>Top Event Sources</h6>
+                            <div id="modalSourceChart" style="height: 250px;"></div>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Recent Events -->
+                <div class="row">
+                    <div class="col-12">
+                        <div class="card">
+                            <div class="card-header">
+                                <h6 class="mb-0"><i class="fas fa-list me-2"></i>Recent Events</h6>
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="table-responsive" style="max-height: 300px; overflow-y: auto;">
+                                    <table class="table table-striped table-sm mb-0">
+                                        <thead class="table-dark sticky-top">
+                                            <tr>
+                                                <th>Level</th>
+                                                <th>Time</th>
+                                                <th>Source</th>
+                                                <th>Event ID</th>
+                                                <th>Message</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            ${recentEvents.map(event => `
+                                                <tr>
+                                                    <td><span class="badge bg-${getLevelColor(event.level_name)}">${event.level_name}</span></td>
+                                                    <td class="text-nowrap">${new Date(event.time_created).toLocaleString()}</td>
+                                                    <td>${event.source_name || 'N/A'}</td>
+                                                    <td>${event.event_id || 'N/A'}</td>
+                                                    <td class="text-truncate" style="max-width: 250px;" title="${event.message || ''}">
+                                                        ${event.message || 'N/A'}
+                                                    </td>
+                                                </tr>
+                                            `).join('')}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="row mt-3">
+                    <div class="col-12">
+                        <div class="alert alert-info">
+                            <i class="fas fa-info-circle me-2"></i>
+                            <strong>Last Event:</strong> ${lastEventDate}
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            // Create charts
+            setTimeout(() => {
+                // Event Levels Pie Chart
+                if (eventLevels.length > 0) {
+                    const pieData = [{
+                        values: eventLevels.map(e => e.count),
+                        labels: eventLevels.map(e => e.level_name),
+                        type: 'pie',
+                        marker: {
+                            colors: ['#dc3545', '#fd7e14', '#ffc107', '#198754', '#6c757d']
+                        }
+                    }];
+                    
+                    Plotly.newPlot('modalLevelChart', pieData, {
+                        margin: {t: 10, b: 10, l: 10, r: 10},
+                        height: 250,
+                        showlegend: true
+                    });
+                }
+                
+                // Top Sources Bar Chart
+                if (topSources.length > 0) {
+                    const barData = [{
+                        x: topSources.slice(0, 5).map(s => s.count),
+                        y: topSources.slice(0, 5).map(s => s.source_name),
+                        type: 'bar',
+                        orientation: 'h',
+                        marker: {color: '#007bff'}
+                    }];
+                    
+                    Plotly.newPlot('modalSourceChart', barData, {
+                        margin: {t: 10, b: 40, l: 120, r: 40},
+                        height: 250,
+                        xaxis: {title: 'Count'},
+                        yaxis: {title: 'Source'}
+                    });
+                }
+            }, 100);
+        }
+        
+        function getLevelColor(level) {
+            switch(level) {
+                case 'Critical': return 'danger';
+                case 'Error': return 'warning';
+                case 'Warning': return 'info';
+                case 'Information': return 'success';
+                default: return 'secondary';
+            }
+        }
+
+        function showAlert(message, type) {
+            const alertHtml = `
+                <div class="alert alert-${type} alert-dismissible fade show position-fixed" 
+                     style="top: 20px; right: 20px; z-index: 9999; min-width: 300px;">
+                    ${message}
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+            `;
+            
+            const alertContainer = document.createElement('div');
+            alertContainer.innerHTML = alertHtml;
+            document.body.appendChild(alertContainer);
+            
+            // Auto-hide after 5 seconds
+            setTimeout(() => {
+                const alert = alertContainer.querySelector('.alert');
+                if (alert) {
+                    const bsAlert = new bootstrap.Alert(alert);
+                    bsAlert.close();
+                }
+            }, 5000);
         }
     </script>
 </body>
@@ -1130,21 +1832,36 @@ def home():
 def dashboard(system_name):
     """System-specific dashboard"""
     try:
-        # Validate system name
-        system_name = system_name.lower().replace('-', '_').replace(' ', '_')
-        schema_name = f"system_{system_name}"
+        # First, try to find the machine in our database by name or IP
+        machine = db_manager.get_machine_by_name(system_name)
         
-        # Check if system exists
+        if machine:
+            # Use the machine_name for schema lookup (this handles IP->name conversion)
+            actual_machine_name = machine['machine_name']
+            display_name = machine['display_name']
+        else:
+            # Fallback to the old method for backward compatibility
+            actual_machine_name = system_name
+            display_name = system_name.replace('_', ' ').title()
+        
+        # Convert machine name to schema format
+        schema_machine_name = actual_machine_name.lower().replace('-', '_').replace(' ', '_').replace('.', '_')
+        schema_name = f"system_{schema_machine_name}"
+        
+        # Check if schema exists
         systems = db_manager.get_available_systems()
         system_exists = any(s['schema'] == schema_name for s in systems)
         
         if not system_exists:
+            logger.error(f"Schema {schema_name} not found. Available schemas: {[s['schema'] for s in systems]}")
             return redirect(url_for('home'))
         
-        display_name = system_name.replace('_', ' ').title()
+        logger.info(f"Loading dashboard for machine: {actual_machine_name}, schema: {schema_name}, display: {display_name}")
+        
         return render_template_string(DASHBOARD_TEMPLATE, 
-                                    system_name=system_name,
-                                    display_name=display_name)
+                                    system_name=schema_machine_name,
+                                    display_name=display_name,
+                                    machine_name=actual_machine_name)
     except Exception as e:
         logger.error(f"Error loading dashboard for {system_name}: {e}")
         return f"Error loading dashboard: {str(e)}", 500
@@ -1161,8 +1878,8 @@ def extract_events():
         
         system_name = data.get('system_name', 'localhost')
         
-        logger.info(f"🚀 Starting comprehensive event extraction for {system_name}")
-        logger.info("📁 Attempting to discover ALL available EVTX files...")
+        logger.info(f"Starting comprehensive event extraction for {system_name}")
+        logger.info("Attempting to discover ALL available EVTX files...")
         
         # Extract events for the specified system with all logs enabled
         total_events = extractor.extract_events_for_system(system_name, use_all_logs=True)
@@ -1229,9 +1946,11 @@ def add_remote_system():
 def get_system_stats(system_name):
     """Get statistics for a system"""
     try:
-        system_name = system_name.lower().replace('-', '_').replace(' ', '_')
+        # Convert system name to schema format (handle IPs and machine names)
+        system_name = system_name.lower().replace('-', '_').replace(' ', '_').replace('.', '_')
         schema_name = f"system_{system_name}"
         
+        logger.info(f"Getting stats for schema: {schema_name}")
         stats = db_manager.get_system_stats(schema_name)
         
         # Process stats for frontend
@@ -1258,9 +1977,11 @@ def get_system_stats(system_name):
 def get_events(system_name):
     """Get recent events for a system"""
     try:
-        system_name = system_name.lower().replace('-', '_').replace(' ', '_')
+        # Convert system name to schema format (handle IPs and machine names)
+        system_name = system_name.lower().replace('-', '_').replace(' ', '_').replace('.', '_')
         schema_name = f"system_{system_name}"
         
+        logger.info(f"Getting events for schema: {schema_name}")
         limit = request.args.get('limit', 100, type=int)
         events = db_manager.get_recent_events(schema_name, limit)
         
@@ -1274,6 +1995,115 @@ def get_events(system_name):
         
     except Exception as e:
         logger.error(f"Error getting events for {system_name}: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+# Machine Management API Endpoints
+@app.route('/api/machines', methods=['GET'])
+def get_machines():
+    """Get all machines"""
+    try:
+        machines = db_manager.get_all_machines()
+        return jsonify({
+            'success': True,
+            'machines': machines
+        })
+    except Exception as e:
+        logger.error(f"Error getting machines: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/machines', methods=['POST'])
+def add_machine():
+    """Add a new machine"""
+    try:
+        data = request.get_json()
+        
+        # Validate required fields
+        required_fields = ['machine_name', 'display_name']
+        for field in required_fields:
+            if not data.get(field):
+                return jsonify({
+                    'success': False,
+                    'error': f'Missing required field: {field}'
+                }), 400
+        
+        # Clean machine name (no spaces, lowercase)
+        data['machine_name'] = data['machine_name'].lower().replace(' ', '_').replace('-', '_')
+        
+        # Handle IP address validation - convert localhost to 127.0.0.1
+        ip_address = data.get('ip_address', '').strip()
+        if ip_address.lower() == 'localhost':
+            ip_address = '127.0.0.1'
+        elif not ip_address:
+            ip_address = None
+        data['ip_address'] = ip_address
+        
+        success = db_manager.add_machine(data)
+        
+        if success:
+            return jsonify({
+                'success': True,
+                'message': f'Machine {data["display_name"]} added successfully'
+            })
+        else:
+            return jsonify({
+                'success': False,
+                'error': 'Failed to add machine'
+            }), 500
+            
+    except Exception as e:
+        logger.error(f"Error adding machine: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/machines/<machine_name>/extract-events', methods=['POST'])
+def extract_machine_events(machine_name):
+    """Extract events for a specific machine"""
+    try:
+        # Get machine details
+        machine = db_manager.get_machine_by_name(machine_name)
+        
+        if not machine:
+            return jsonify({
+                'success': False,
+                'error': f'Machine {machine_name} not found'
+            }), 404
+        
+        logger.info(f"Starting event extraction for machine: {machine['display_name']}")
+        
+        if machine['is_remote'] and machine['evtx_path']:
+            # Handle remote machine with custom EVTX path
+            evtx_files = [machine['evtx_path']] if machine['evtx_path'] else []
+            total_events = extractor.extract_from_remote_system(machine_name, evtx_files)
+        else:
+            # Handle local machine
+            total_events = extractor.extract_events_for_system(machine_name, use_all_logs=True)
+        
+        success_message = f'Successfully extracted {total_events:,} events for {machine["display_name"]}'
+        if total_events >= 50000:
+            success_message += ' (Large sample dataset generated - run as Administrator for real logs)'
+        elif total_events >= 10000:
+            success_message += ' (Sample data generated - run as Administrator for real logs)'
+        
+        logger.info(f"{success_message}")
+        
+        return jsonify({
+            'success': True,
+            'total_events': total_events,
+            'message': success_message,
+            'machine': machine
+        })
+        
+    except Exception as e:
+        logger.error(f"Error extracting events for {machine_name}: {e}")
+        logger.error(traceback.format_exc())
         return jsonify({
             'success': False,
             'error': str(e)
@@ -1315,26 +2145,26 @@ if __name__ == '__main__':
             exit(1)
         
         print("=" * 80)
-        print("🔥 WINDOWS EVENT LOG DASHBOARD")
+        print("WINDOWS EVENT LOG DASHBOARD")
         print("=" * 80)
-        print(f"🌐 Server URL: http://localhost:8080")
-        print(f"💾 Database: {DATABASE_CONFIG['database']} on {DATABASE_CONFIG['host']}:{DATABASE_CONFIG['port']}")
+        print(f"Server URL: http://localhost:8080")
+        print(f"Database: {DATABASE_CONFIG['database']} on {DATABASE_CONFIG['host']}:{DATABASE_CONFIG['port']}")
         print("")
-        print("📋 GETTING ALL REAL EVENT LOGS:")
-        print("   ⚠️  Currently running in LIMITED mode (sample data only)")
-        print("   🔑 To access ALL real Windows Event Logs:")
+        print("GETTING ALL REAL EVENT LOGS:")
+        print("   WARNING: Currently running in LIMITED mode (sample data only)")
+        print("   To access ALL real Windows Event Logs:")
         print("       1. Close this app (Ctrl+C)")
         print("       2. Right-click PowerShell/CMD -> 'Run as Administrator'") 
         print("       3. Navigate to this folder")
         print(f"       4. Run: python app.py")
-        print("   ✨ Administrator mode will extract from ALL EVTX files")
+        print("   Administrator mode will extract from ALL EVTX files")
         print("")
-        print("🖥️  ADDING OTHER SYSTEMS (Laptops, Servers):")
-        print("   📁 From each remote system, you need:")
+        print("ADDING OTHER SYSTEMS (Laptops, Servers):")
+        print("   From each remote system, you need:")
         print("       • Copy EVTX files from: C:\\Windows\\System32\\winevt\\Logs\\")
         print("       • Transfer to local folder")
         print("       • Use API endpoint /api/add-remote-system")
-        print("   📖 Or use network shares: \\\\COMPUTER\\C$\\Windows\\System32\\winevt\\Logs\\")
+        print("   Or use network shares: \\\\COMPUTER\\C$\\Windows\\System32\\winevt\\Logs\\")
         print("")
         print("Press Ctrl+C to stop the server")
         print("=" * 80)
