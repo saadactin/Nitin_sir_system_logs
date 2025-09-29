@@ -1,0 +1,6 @@
+flask==2.3.3
+psycopg2-binary==2.9.9
+python-evtx==0.8.1
+pandas==2.0.3
+plotly==5.15.0
+waitress==2.1.2
